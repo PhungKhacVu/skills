@@ -19,6 +19,8 @@ import socket
 import time
 import sys
 import argparse
+import shlex
+import os
 
 def is_server_ready(port, timeout=30):
     """Wait for server to be ready by polling the port."""
@@ -65,13 +67,81 @@ def main():
         for i, server in enumerate(servers):
             print(f"Starting server {i+1}/{len(servers)}: {server['cmd']}")
 
-            # Use shell=True to support commands with cd and &&
-            process = subprocess.Popen(
-                server['cmd'],
-                shell=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
-            )
+            # Safely parse the command to support 'cd', '&&', and environment variables without shell=True.
+            # This is a basic implementation to support the most common use cases while avoiding
+            # the security risks of shell=True.
+            tokens = shlex.split(server['cmd'])
+            commands = []
+            current_command = []
+            for token in tokens:
+                if token == '&&':
+                    if current_command:
+                        commands.append(current_command)
+                    current_command = []
+                else:
+                    current_command.append(token)
+            if current_command:
+                commands.append(current_command)
+
+            if not commands:
+                raise RuntimeError(f"Empty server command: {server['cmd']}")
+
+            cwd = os.getcwd()
+            env = os.environ.copy()
+
+            def run_safely(cmd_tokens, current_cwd, current_env, is_last=False):
+                # Handle environment variables (e.g., PORT=3000 npm start)
+                cmd_env = current_env.copy()
+                actual_cmd = []
+                for j, token in enumerate(cmd_tokens):
+                    if '=' in token and not actual_cmd:
+                        key, value = token.split('=', 1)
+                        cmd_env[key] = value
+                    else:
+                        actual_cmd = cmd_tokens[j:]
+                        break
+
+                if not actual_cmd:
+                    return None, current_cwd, cmd_env
+
+                if actual_cmd[0] == 'cd':
+                    if len(actual_cmd) > 1:
+                        path = os.path.expanduser(actual_cmd[1])
+                        new_cwd = os.path.abspath(os.path.join(current_cwd, path))
+                        return None, new_cwd, cmd_env
+                    return None, current_cwd, cmd_env
+
+                if is_last:
+                    # For the last command, we use Popen to keep it running
+                    return subprocess.Popen(
+                        actual_cmd,
+                        shell=False,
+                        cwd=current_cwd,
+                        env=cmd_env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE
+                    ), current_cwd, cmd_env
+                else:
+                    # For intermediate commands, we run them to completion
+                    subprocess.run(
+                        actual_cmd,
+                        cwd=current_cwd,
+                        env=cmd_env,
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE
+                    )
+                    return None, current_cwd, cmd_env
+
+            # Execute all but the last command in the && chain
+            for cmd_tokens in commands[:-1]:
+                _, cwd, env = run_safely(cmd_tokens, cwd, env)
+
+            # The last command is the one we keep the process for
+            process, cwd, env = run_safely(commands[-1], cwd, env, is_last=True)
+            if process is None:
+                # This could happen if the last "command" was just a cd or env var assignment
+                raise RuntimeError(f"Server command did not result in a running process: {server['cmd']}")
             server_processes.append(process)
 
             # Wait for this server to be ready
